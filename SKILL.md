@@ -1,5 +1,7 @@
 ---
+name: deepspeed-finetune
 description: "Fine-tune large language models using DeepSpeed on local or remote GPUs."
+version: 1.0.0
 metadata:
   openclaw:
     requires:
