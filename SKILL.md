@@ -7,7 +7,7 @@ metadata:
         - python3
         - deepspeed
     emoji: "⚡"
-    homepage: https://github.com/PawnOfDelock/deepspeed-finetune
+    homepage: https://github.com/PawnOfDelock/openclaw-skill-deepspeed-finetune
 ---
 
 # DeepSpeed Fine-tuning Skill
