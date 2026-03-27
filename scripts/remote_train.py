@@ -431,6 +431,13 @@ def setup_keys(args):
     if result.returncode != 0:
         print(f"❌ 密钥生成失败: {result.stderr}")
         sys.exit(1)
+    # 确保私钥权限正确（ssh-keygen 通常会自动设置，但显式检查更安全）
+    os.chmod(DEFAULT_KEY_PATH, 0o600)
+    os.chmod(f"{DEFAULT_KEY_PATH}.pub", 0o644)
+    # 确保 ~/.ssh 目录权限正确
+    ssh_dir = os.path.dirname(DEFAULT_KEY_PATH)
+    if os.path.isdir(ssh_dir):
+        os.chmod(ssh_dir, 0o700)
     print(f"✅ 密钥已生成: {DEFAULT_KEY_PATH}")
 
     # 2. 上传公钥到远程机器
