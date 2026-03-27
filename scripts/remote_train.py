@@ -407,117 +407,6 @@ def get_logs(args):
     print(stdout if stdout.strip() else "⚠️ 无日志输出")
 
 
-def install_deps(args):
-    """在远程服务器上后台安装依赖，日志写入文件，不阻塞。"""
-    session = _get_session()
-    if not session:
-        print("❌ 未找到会话文件，请先运行 launch")
-        sys.exit(1)
-
-    host, port = session["host"], session["port"]
-    remote_dir = session.get("remote_dir", "/root")
-
-    packages = args.packages if hasattr(args, 'packages') and args.packages else ""
-    pip_args = args.pip_args if hasattr(args, 'pip_args') and args.pip_args else ""
-    python = session.get("remote_python", "python3") if not args.python else args.python
-
-    log_file = f"{remote_dir}/install_deps.log"
-    safe_log = _shell_safe(log_file)
-    safe_python = _shell_safe(python)
-
-    if args.requirements:
-        # 从 requirements 文件安装
-        safe_req = _shell_safe(args.requirements)
-        remote_cmd = (
-            f"nohup {safe_python} -m pip install -r {safe_req} {pip_args} "
-            f"> {safe_log} 2>&1 & echo $!; exit"
-        )
-    elif packages:
-        safe_pkgs = _shell_safe(packages)
-        remote_cmd = (
-            f"nohup {safe_python} -m pip install {safe_pkgs} {pip_args} "
-            f"> {safe_log} 2>&1 & echo $!; exit"
-        )
-    else:
-        print("❌ 请通过 --packages 或 --requirements 指定要安装的内容")
-        sys.exit(1)
-
-    print(f"📦 正在远程安装依赖...")
-    stdout, stderr, code = _ssh_exec(host, port, remote_cmd, timeout=15)
-
-    if code != 0:
-        print(f"❌ 启动安装失败: {stderr}")
-        sys.exit(1)
-
-    pid = stdout.strip().split('\n')[-1]
-    print(f"✅ 安装已在后台启动，远程 PID: {pid}")
-    print(f"📋 安装日志: {host}:{log_file}")
-    print(f"💡 使用 'dep-status' 命令查看进度")
-
-    # 更新 session 文件
-    session["install_pid"] = pid
-    session["install_log"] = log_file
-    session["install_started"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    _save_session(session)
-
-
-def dep_status(args):
-    """查看远程依赖安装进度。"""
-    session = _get_session()
-    if not session:
-        print("❌ 未找到会话文件")
-        sys.exit(1)
-
-    host, port = session["host"], session["port"]
-    pid = session.get("install_pid")
-    log_path = session.get("install_log", f"{session.get('remote_dir', '/root')}/install_deps.log")
-
-    # 检查进程
-    running = False
-    if pid:
-        safe_pid = _safe_int(pid)
-        check_cmd = f"ps -p {safe_pid} --no-headers 2>/dev/null && echo RUNNING || echo DONE"
-        stdout, _, code = _ssh_exec(host, port, check_cmd)
-        if "RUNNING" in stdout:
-            running = True
-            print(f"🟢 安装进行中 (PID {pid})")
-        else:
-            print(f"🏁 安装进程已结束 (PID {pid})")
-
-    # 日志尾部
-    safe_log = _shell_safe(log_path)
-    tail_n = _safe_int(args.tail_lines if hasattr(args, 'tail_lines') and args.tail_lines else 20)
-    log_cmd = f"tail -{tail_n} {safe_log} 2>/dev/null"
-    stdout, _, _ = _ssh_exec(host, port, log_cmd, timeout=15)
-
-    if stdout.strip():
-        print(f"\n📋 安装日志 ({log_path}):")
-        print("-" * 60)
-        print(stdout.strip())
-
-        # 检查是否成功
-        if not running:
-            if "Successfully installed" in stdout or "Successfully installed" in stdout:
-                print(f"\n✅ 依赖安装成功！")
-            elif "error" in stdout.lower() or "failed" in stdout.lower():
-                print(f"\n❌ 安装过程中出现错误，请查看完整日志")
-            else:
-                # 可能成功但尾部没显示，检查更多
-                full_cmd = f"grep -i 'successfully installed\\|error\\|failed' {safe_log} 2>/dev/null | tail -5"
-                full_out, _, _ = _ssh_exec(host, port, full_cmd)
-                if full_out.strip():
-                    print(f"\n📊 结果摘要: {full_out.strip()}")
-    else:
-        print("⚠️ 安装日志为空或不存在")
-
-    # 日志大小
-    size_cmd = f"stat --format=%s {safe_log} 2>/dev/null"
-    stdout, _, _ = _ssh_exec(host, port, size_cmd)
-    if stdout.strip():
-        size_kb = int(stdout.strip()) / 1024
-        print(f"\n📄 日志大小: {size_kb:.1f} KB")
-
-
 def remote_exec(args):
     """在远程服务器上执行任意命令并返回输出。用于快速检查。"""
     host = args.host
@@ -740,17 +629,6 @@ def main():
     logs_parser = subparsers.add_parser("logs", help="获取日志")
     logs_parser.add_argument("--tail-lines", type=int, default=100, help="显示最后N行日志")
 
-    # install-deps 命令
-    dep_parser = subparsers.add_parser("install-deps", help="在远程服务器后台安装依赖")
-    dep_parser.add_argument("--packages", help="要安装的包列表（空格分隔），如 'torch transformers deepspeed'")
-    dep_parser.add_argument("--requirements", help="requirements 文件路径（远程路径）")
-    dep_parser.add_argument("--pip-args", default="", help="额外的 pip 参数，如 '--index-url ...'")
-    dep_parser.add_argument("--python", help="远程 Python 路径（默认使用 session 中的）")
-
-    # dep-status 命令
-    ds_parser = subparsers.add_parser("dep-status", help="查看依赖安装进度")
-    ds_parser.add_argument("--tail-lines", type=int, default=20, help="显示最后N行日志")
-
     # remote-exec 命令
     re_parser = subparsers.add_parser("remote-exec", help="在远程执行命令并返回输出")
     re_parser.add_argument("--host", help="SSH 地址（不指定则使用 session）")
@@ -775,10 +653,6 @@ def main():
 
     if args.command == "launch":
         launch(args)
-    elif args.command == "install-deps":
-        install_deps(args)
-    elif args.command == "dep-status":
-        dep_status(args)
     elif args.command == "remote-exec":
         remote_exec(args)
     elif args.command == "status":

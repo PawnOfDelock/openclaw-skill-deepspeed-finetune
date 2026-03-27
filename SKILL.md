@@ -71,9 +71,9 @@ This skill enables OpenClaw to perform efficient model fine-tuning using DeepSpe
 ```
 # 1. 主 agent spawn subagent 执行远程操作
 sessions_spawn(
-  task="连接远程服务器并安装依赖。执行命令：
-    REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py install-deps --packages 'torch deepspeed transformers peft'
-    安装完成后运行 dep-status 确认结果，返回安装是否成功及日志摘要。",
+  task="连接远程服务器并安装依赖。通过 env 传入密码，执行远程 SSH 命令安装依赖：
+    exec(command='sshpass -p XXX ssh ... pip install torch deepspeed transformers peft', env={...})
+    返回安装是否成功。",
   label="install-deps",
   mode="run"
 )
@@ -195,36 +195,25 @@ REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py launch \
   --script train_qwen25_0.5b.py \
   --log train_log.txt
 
-# 2. Install dependencies in background (non-blocking!)
-python3 scripts/remote_train.py install-deps \
-  --packages "torch deepspeed transformers peft datasets accelerate"
-
-# or install from requirements file
-python3 scripts/remote_train.py install-deps \
-  --requirements /root/requirements.txt
-
-# 3. Check dependency installation progress
-python3 scripts/remote_train.py dep-status [--tail-lines 20]
-
-# 4. Check training status (reuses ControlMaster, no password needed)
+# 2. Check training status (reuses ControlMaster, no password needed)
 python3 scripts/remote_train.py status --tail-lines 20
 
-# 5. Get more logs
+# 3. Get more logs
 python3 scripts/remote_train.py logs --tail-lines 100
 
-# 6. Run a quick command on remote (for checks like nvidia-smi, free -h)
+# 4. Run a quick command on remote (for checks like nvidia-smi, free -h)
 python3 scripts/remote_train.py remote-exec "nvidia-smi"
 
-# 7. Stop if needed
+# 6. Stop if needed
 python3 scripts/remote_train.py stop
 
-# 8. Setup SSH key authentication
+# 7. Setup SSH key authentication
 REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py setup-keys \
   --host root@connect.example.com \
   --port 37474 \
   [--use-passphrase]  # 从 REMOTE_SSH_KEY_PASSPHRASE 环境变量读取
 
-# 9. Check connection status
+# 8. Check connection status
 python3 scripts/remote_train.py check-connection
 ```
 
