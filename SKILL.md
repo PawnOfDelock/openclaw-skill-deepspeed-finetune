@@ -143,6 +143,13 @@ Training scripts must:
 - Redirect output to log file (`> train_log.txt 2>&1`)
 - Include parseable loss/epoch info (e.g., HF Trainer JSON log format)
 
+### ⚠️ Security Notes
+
+- **Host Key Verification**: SSH connections use `StrictHostKeyChecking=no`, which skips host key verification. This is necessary for automated password-based connections (sshpass doesn't support interactive host key prompts), but exposes the connection to potential man-in-the-middle attacks. **Mitigation**: After initial setup, configure SSH key authentication and run `ssh-keyscan <host> >> ~/.ssh/known_hosts` to permanently trust the host key. Subsequent connections via ControlMaster will use the saved host key.
+- **密码/口令**: 仅通过环境变量传入子进程，从不写入任何文件
+- **Session 文件**: `.remote_train_session.json` 只存 host/port/pid/log 等非敏感信息
+- **SSH ControlMaster socket**: 存储在系统临时目录，建议定期清理（`rm -rf /tmp/deepspeed_remote_ssh/`）
+
 ### Session Management
 
 `remote_train.py launch` creates `.remote_train_session.json` locally with **non-sensitive** connection info only (host, port, pid, log path). **No passwords or passphrases are ever written to this file.**
