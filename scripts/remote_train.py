@@ -178,11 +178,12 @@ def _ensure_control_master(host, port):
         ]
         if passphrase:
             # 使用 SSH_ASKPASS 自动传入口令（无需 pexpect 依赖）
-            askpass_script = f"#!/bin/sh\necho '{passphrase}'\n"
+            # 注意：临时文件会在 finally 块中立即删除，passphrase 在磁盘上的生命周期极短
             askpass_path = os.path.join(SOCKET_DIR, f"askpass_{os.getpid()}")
             with open(askpass_path, "w") as f:
-                f.write(askpass_script)
-            os.chmod(askpass_path, 0o700)
+                os.chmod(askpass_path, 0o700)
+                f.write("#!/bin/sh\n")
+                f.write(f"cat <<'ASKPASS_EOF'\n{passphrase}\nASKPASS_EOF\n")
             try:
                 env = {**os.environ, "DISPLAY": ":0", "SSH_ASKPASS": askpass_path, "SSH_ASKPASS_REQUIRE": "force"}
                 result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=15, env=env)
@@ -433,13 +434,17 @@ def setup_keys(args):
     with open(pub_key_path) as f:
         pub_key = f.read().strip()
 
-    # 创建 .ssh 目录并追加公钥
+    # 创建 .ssh 目录并追加公钥（使用 base64 编码避免 shell 注入）
+    import base64
+    pub_key_b64 = base64.b64encode(pub_key.encode()).decode()
     remote_setup = (
         f"mkdir -p ~/.ssh && "
         f"chmod 700 ~/.ssh && "
         f"touch ~/.ssh/authorized_keys && "
         f"chmod 600 ~/.ssh/authorized_keys && "
-        f"grep -qF '{pub_key}' ~/.ssh/authorized_keys || echo '{pub_key}' >> ~/.ssh/authorized_keys"
+        f"grep -qF '{pub_key_b64}' ~/.ssh/.deepspeed_setup_marker 2>/dev/null || "
+        f"(echo '{pub_key_b64}' >> ~/.ssh/.deepspeed_setup_marker && "
+        f"echo '{pub_key_b64}' | base64 -d >> ~/.ssh/authorized_keys)"
     )
     print(f"📤 正在将公钥上传到 {host}...")
     stdout, stderr, code = sshpass_exec(host, port, password, remote_setup, timeout=15)

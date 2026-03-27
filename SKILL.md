@@ -1,7 +1,6 @@
 ---
 name: deepspeed-finetune
 description: "Fine-tune large language models using DeepSpeed on local or remote GPUs."
-version: 1.0.0
 metadata:
   openclaw:
     requires:
@@ -10,6 +9,7 @@ metadata:
         - deepspeed
     emoji: "⚡"
     homepage: https://github.com/PawnOfDelock/openclaw-skill-deepspeed-finetune
+    version: 1.1.0
 ---
 
 # DeepSpeed Fine-tuning Skill
