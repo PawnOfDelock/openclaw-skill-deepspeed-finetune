@@ -54,7 +54,20 @@ import shutil
 
 SESSION_FILE = ".remote_train_session.json"
 DEFAULT_KEY_PATH = os.path.expanduser("~/.ssh/deepspeed_remote")
-SOCKET_DIR = os.path.join(tempfile.gettempdir(), "deepspeed_remote_ssh")
+def _shell_safe(s):
+    """对字符串进行 shell 转义，防止命令注入。"""
+    return subprocess.list2cmdline([s])
+
+
+def _safe_int(s):
+    """确保值是正整数，防止数字相关的注入。"""
+    try:
+        v = int(s)
+        if v > 0:
+            return str(v)
+    except (ValueError, TypeError):
+        pass
+    raise ValueError(f"Expected positive integer, got: {s}")
 
 
 def _socket_path(host, port):
@@ -262,9 +275,13 @@ def launch(args):
 
     # 3. 启动远程训练
     log_path = f"{args.remote_dir}/{args.log}"
+    safe_dir = _shell_safe(args.remote_dir)
+    safe_python = _shell_safe(args.remote_python)
+    safe_script = _shell_safe(os.path.basename(args.script))
+    safe_log = _shell_safe(log_path)
     remote_cmd = (
-        f"cd {args.remote_dir} && "
-        f"nohup {args.remote_python} -u {os.path.basename(args.script)} > {log_path} 2>&1 & echo $!; exit"
+        f"cd {safe_dir} && "
+        f"nohup {safe_python} -u {safe_script} > {safe_log} 2>&1 & echo $!; exit"
     )
     print(f"🚀 在 {host} 上启动训练...")
     stdout, stderr, code = _ssh_exec(host, port, remote_cmd, timeout=30)
@@ -308,7 +325,8 @@ def get_status(args):
 
     # 检查进程
     if pid:
-        check_cmd = f"ps -p {pid} -o pid,pcpu,pmem,etime,args --no-headers 2>/dev/null"
+        safe_pid = _safe_int(pid)
+        check_cmd = f"ps -p {safe_pid} -o pid,pcpu,pmem,etime,args --no-headers 2>/dev/null"
         stdout, _, code = _ssh_exec(host, port, check_cmd)
         if code == 0 and stdout.strip():
             print(f"🟢 训练进程运行中:")
@@ -326,7 +344,9 @@ def get_status(args):
 
     # 日志
     if log_path:
-        log_cmd = f"tail -{tail_lines} {log_path} 2>/dev/null"
+        safe_log = _shell_safe(log_path)
+        safe_tail = _safe_int(tail_lines)
+        log_cmd = f"tail -{safe_tail} {safe_log} 2>/dev/null"
         stdout, _, _ = _ssh_exec(host, port, log_cmd)
         if stdout.strip():
             print(f"\n📋 最新日志 ({log_path}):")
@@ -360,7 +380,8 @@ def get_status(args):
             print("⚠️ 日志文件为空或不存在")
 
         # 日志大小
-        size_cmd = f"stat --format=%s {log_path} 2>/dev/null"
+        safe_size_log = _shell_safe(log_path)
+        size_cmd = f"stat --format=%s {safe_size_log} 2>/dev/null"
         stdout, _, _ = _ssh_exec(host, port, size_cmd)
         if stdout.strip():
             size_kb = int(stdout.strip()) / 1024
@@ -378,8 +399,9 @@ def get_logs(args):
     port = session["port"]
     log_path = session.get("log", f"{session.get('remote_dir', '/root')}/{args.log}")
 
-    lines = args.tail_lines if args.tail_lines else 100
-    log_cmd = f"tail -{lines} {log_path} 2>/dev/null"
+    lines = _safe_int(args.tail_lines if args.tail_lines else 100)
+    safe_log = _shell_safe(log_path)
+    log_cmd = f"tail -{lines} {safe_log} 2>/dev/null"
     stdout, _, _ = _ssh_exec(host, port, log_cmd, timeout=30)
     print(stdout if stdout.strip() else "⚠️ 无日志输出")
 
@@ -397,7 +419,8 @@ def stop(args):
         sys.exit(1)
 
     host, port = session["host"], session["port"]
-    kill_cmd = f"kill {pid} 2>/dev/null; sleep 1; ps -p {pid} 2>/dev/null || echo 'Process terminated'"
+    safe_pid = _safe_int(pid)
+    kill_cmd = f"kill {safe_pid} 2>/dev/null; sleep 1; ps -p {safe_pid} 2>/dev/null || echo 'Process terminated'"
     stdout, _, _ = _ssh_exec(host, port, kill_cmd)
     print(f"🛑 终止进程 PID {pid}")
     print(stdout.strip())
