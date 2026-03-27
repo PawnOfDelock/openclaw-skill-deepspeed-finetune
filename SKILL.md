@@ -28,25 +28,80 @@ This skill enables OpenClaw to perform efficient model fine-tuning using DeepSpe
 
 **When training must run on a remote GPU server, use async mode — never block the main process.**
 
-### Steps
+### Security Model
 
-1. **Launch training (async)** — Use `scripts/remote_train.py launch`, returns immediately
-2. **Poll progress** — Use `scripts/remote_train.py status`, reads tail of log file
-3. **Report to user** — Parse loss, epoch, eval_loss from logs
-4. **Retrieve results** — Use `scripts/remote_train.py logs` for full log
+密码和口令通过 **环境变量** 传入子进程，**从不写入任何本地文件**。首次连接后建立 SSH ControlMaster socket，后续所有操作复用已认证通道，不再需要密码。
 
-### Example
+支持配置 SSH 密钥认证来彻底消除密码传输（见下方"SSH 密钥认证配置"流程）。
+
+### Agent 操作指南（重要！）
+
+**你（agent）在处理远程训练时，必须遵循以下流程：**
+
+#### Step 1: 获取密码并验证连接
+
+当用户提供远程机器的密码时，通过 `exec` 的 `env` 参数注入环境变量，**不要将密码写入任何文件**：
+
+```
+exec(
+  command="python3 scripts/remote_train.py launch --host root@... --port 37474 --script train.py",
+  env={"REMOTE_SSH_PASSWORD": "用户提供的密码"}
+)
+```
+
+#### Step 2: 连接成功后，询问是否配置密钥认证
+
+连接成功后，向用户展示以下话术（使用你的自然语言风格，不要照搬）：
+
+> ✅ 已成功连接到远程机器。
+>
+> 接下来我建议配置 SSH 密钥认证，以后就不需要再输密码了。
+>
+> 原理是这样的：我会在本地生成一对钥匙——**私钥**和**公钥**。可以理解为一把锁和一把开锁的钥匙：
+>
+> - **公钥（锁）** → 装到远程机器上，谁都能看到，但只有配对的钥匙才能开
+> - **私钥（钥匙）** → 留在本地，永远不离开这台服务器，这才是真正用来开门的
+>
+> 所以公钥放在远程机器上是安全的，没有私钥它就是一块废铁。
+>
+> 但在配置之前，需要确认一件事：
+>
+> **这台运行我的服务器是你独占使用的吗？**（只有你能登录）
+>
+> - **是** → 私钥不设口令，以后连接全自动，最省心
+> - **否 / 不确定** → 建议给私钥设一道口令。连接时需要输入一次口令来解锁私钥，稍微麻烦一点，但即使别人拿到了私钥文件，没有口令也用不了
+
+#### Step 3: 根据用户选择配置密钥
+
+- 如果用户选择**独占环境**：
+  ```
+  exec(
+    command="python3 scripts/remote_train.py setup-keys --host root@... --port 37474",
+    env={"REMOTE_SSH_PASSWORD": "密码"}
+  )
+  ```
+
+- 如果用户选择**非独占环境**，用户指定口令后：
+  ```
+  exec(
+    command="python3 scripts/remote_train.py setup-keys --host root@... --port 37474 --passphrase '用户指定的口令'",
+    env={"REMOTE_SSH_PASSWORD": "密码"}
+  )
+  ```
+
+- 如果用户**跳过**密钥配置：继续使用当前密码连接，后续操作仍需通过环境变量传入密码。
+
+### Commands
 
 ```bash
-# 1. Launch remote training (async)
-python3 scripts/remote_train.py launch \
+# 1. Launch remote training (password via env var, async)
+REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py launch \
   --host root@connect.example.com \
   --port 37474 \
-  --password YOUR_PASSWORD \
   --script train_qwen25_0.5b.py \
   --log train_log.txt
 
-# 2. Check status (non-blocking, call anytime)
+# 2. Check status (reuses ControlMaster, no password needed)
 python3 scripts/remote_train.py status --tail-lines 20
 
 # 3. Get more logs
@@ -54,6 +109,15 @@ python3 scripts/remote_train.py logs --tail-lines 100
 
 # 4. Stop if needed
 python3 scripts/remote_train.py stop
+
+# 5. Setup SSH key authentication
+REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py setup-keys \
+  --host root@connect.example.com \
+  --port 37474 \
+  [--passphrase "my-secret"]
+
+# 6. Check connection status
+python3 scripts/remote_train.py check-connection
 ```
 
 ### Log Format Requirements
@@ -65,17 +129,9 @@ Training scripts must:
 
 ### Session Management
 
-`remote_train.py launch` creates `.remote_train_session.json` locally with connection info.
-Subsequent `status`, `logs`, `stop` commands auto-read this file — no need to repeat args.
+`remote_train.py launch` creates `.remote_train_session.json` locally with **non-sensitive** connection info only (host, port, pid, log path). **No passwords or passphrases are ever written to this file.**
 
-### ⚠️ Security Warning
-
-**Password Storage**: This tool stores SSH passwords in **plaintext** in the `.remote_train_session.json` session file (located in the working directory). This file is excluded from Git via `.gitignore`, but anyone with access to your local filesystem can read it.
-
-**Recommendations**:
-- Use SSH key authentication instead of passwords when possible
-- Delete `.remote_train_session.json` when no longer needed
-- Ensure proper file permissions on the working directory
+Subsequent `status`, `logs`, `stop` commands auto-read this file and reuse the ControlMaster socket — no need to repeat connection args or provide passwords.
 
 ## Core Capabilities
 

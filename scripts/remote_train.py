@@ -2,41 +2,43 @@
 """
 远程训练管理器：在远程 GPU 服务器上异步执行训练，通过日志文件监控进度。
 
-设计原则：
-1. 异步执行 — 启动训练后立即返回，不阻塞主进程
-2. 实时日志 — 训练脚本使用 -u (unbuffered) + tee 写日志
-3. 进度轮询 — 主进程通过读取日志文件获取最新进度
-4. 状态追踪 — 通过状态文件记录训练状态（running/completed/failed）
+安全设计：
+1. 密码/口令通过环境变量传入，从不写入任何文件
+2. 首次连接后建立 SSH ControlMaster socket，后续复用，不需要密码
+3. 支持自动配置 SSH 密钥认证，彻底消除密码传输
+4. Session 文件只存 host/port/log/socket 等非敏感信息
+
+环境变量：
+    REMOTE_SSH_PASSWORD — SSH 登录密码（仅在首次连接或无密钥时需要）
+    REMOTE_SSH_KEY_PASSPHRASE — SSH 私钥口令（如果私钥设了口令）
+    REMOTE_TRAIN_SSH_KEY — 私钥路径（默认 ~/.ssh/deepspeed_remote）
 
 使用方式（在本地机器上调用）：
-    # 1. 启动远程训练（异步，立即返回）
-    python3 scripts/remote_train.py launch \\
+
+    # 1. 首次连接 + 启动训练（密码通过环境变量传入）
+    REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py launch \\
         --host user@your-server.com \\
         --port 22 \\
-        --password YOUR_PASSWORD \\
         --script train_qwen25_0.5b.py \\
         --log train_log.txt
 
-    # 2. 查询训练进度（随时调用）
-    python3 scripts/remote_train.py status \\
-        --host user@your-server.com \\
-        --port 22 \\
-        --password YOUR_PASSWORD \\
-        --log train_log.txt
+    # 2. 查询训练进度（复用 ControlMaster，不需要密码）
+    python3 scripts/remote_train.py status [--tail-lines 30]
 
     # 3. 获取完整日志
-    python3 scripts/remote_train.py logs \\
-        --host user@your-server.com \\
-        --port 22 \\
-        --password YOUR_PASSWORD \\
-        --log train_log.txt
+    python3 scripts/remote_train.py logs [--tail-lines 100]
 
     # 4. 终止训练
-    python3 scripts/remote_train.py stop \\
+    python3 scripts/remote_train.py stop
+
+    # 5. 配置 SSH 密钥认证（需要密码环境变量）
+    REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py setup-keys \\
         --host user@your-server.com \\
         --port 22 \\
-        --password YOUR_PASSWORD \\
-        --log train_log.txt
+        [--passphrase "my-secret"]  # 可选，建议非独占环境设置
+
+    # 6. 验证连接（检查 ControlMaster 或密钥是否可用）
+    python3 scripts/remote_train.py check-connection
 """
 
 import argparse
@@ -46,246 +48,545 @@ import sys
 import json
 import os
 import time
+import tempfile
+import shutil
 
 
-def ssh_exec(host, port, password, cmd, timeout=15):
-    """在远程服务器上执行命令并返回输出。"""
+SESSION_FILE = ".remote_train_session.json"
+DEFAULT_KEY_PATH = os.path.expanduser("~/.ssh/deepspeed_remote")
+SOCKET_DIR = os.path.join(tempfile.gettempdir(), "deepspeed_remote_ssh")
+
+
+def _socket_path(host, port):
+    """生成 SSH ControlMaster socket 路径。"""
+    safe_name = re.sub(r'[^a-zA-Z0-9]', '_', f"{host}_{port}")
+    return os.path.join(SOCKET_DIR, f"ctrl_{safe_name}")
+
+
+def _get_session():
+    """读取本地 session 文件，不存在则返回 None。"""
+    if os.path.exists(SESSION_FILE):
+        with open(SESSION_FILE) as f:
+            return json.load(f)
+    return None
+
+
+def _save_session(session):
+    """保存 session 文件（不包含密码/口令等敏感信息）。"""
+    # 安全检查：确保不写入敏感字段
+    sensitive_keys = {"password", "passphrase", "key_passphrase", "REMOTE_SSH_PASSWORD"}
+    for key in sensitive_keys:
+        if key in session:
+            del session[key]
+    with open(SESSION_FILE, "w") as f:
+        json.dump(session, f, indent=2, ensure_ascii=False)
+
+
+def _get_password():
+    """从环境变量获取 SSH 密码。"""
+    return os.environ.get("REMOTE_SSH_PASSWORD", "")
+
+
+def _get_key_passphrase():
+    """从环境变量获取私钥口令。"""
+    return os.environ.get("REMOTE_SSH_KEY_PASSPHRASE", "")
+
+
+def _build_ssh_base(host, port, use_key=True):
+    """构建基础 SSH 参数列表（不含密码）。"""
+    cmd = [
+        "ssh",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ConnectTimeout=10",
+        "-p", str(port),
+    ]
+
+    # 优先使用 ControlMaster socket
+    socket = _socket_path(host, port)
+    if os.path.exists(socket):
+        cmd.extend(["-S", socket])
+    elif use_key and os.path.exists(DEFAULT_KEY_PATH):
+        cmd.extend(["-i", DEFAULT_KEY_PATH])
+
+    cmd.append(host)
+    return cmd
+
+
+def _ssh_exec(host, port, cmd, timeout=15):
+    """在远程服务器上执行命令。优先使用 ControlMaster，其次密钥，最后密码。"""
+    # 尝试 ControlMaster 或密钥
+    ssh_cmd = _build_ssh_base(host, port, use_key=True)
+    ssh_cmd.append(cmd)
+    try:
+        result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
+        if result.returncode == 0:
+            return result.stdout, result.stderr, 0
+        # 密钥认证失败，尝试密码
+    except subprocess.TimeoutExpired:
+        return "", "SSH timeout", 1
+
+    # Fallback: 使用密码（仅从环境变量读取）
+    password = _get_password()
+    if not password:
+        return "", "认证失败：无可用密钥且未设置 REMOTE_SSH_PASSWORD 环境变量", 1
+
     ssh_cmd = [
         "sshpass", "-p", password,
         "ssh", "-o", "StrictHostKeyChecking=no",
         "-o", "ServerAliveInterval=30",
         "-o", "ConnectTimeout=10",
-        "-p", str(port), host,
-        cmd
+        "-p", str(port), host, cmd
     ]
     try:
-        result = subprocess.run(
-            ssh_cmd, capture_output=True, text=True, timeout=timeout
-        )
+        result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
         return result.stdout, result.stderr, result.returncode
     except subprocess.TimeoutExpired:
         return "", "SSH timeout", 1
 
 
-def scp_upload(host, port, password, local_path, remote_path):
-    """上传文件到远程服务器。"""
-    scp_cmd = [
-        "sshpass", "-p", password,
-        "scp", "-o", "StrictHostKeyChecking=no",
-        "-P", str(port), local_path, f"{host}:{remote_path}"
-    ]
-    result = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=60)
-    return result.returncode == 0
+def _ensure_control_master(host, port):
+    """建立 SSH ControlMaster 连接（后台常驻，复用已认证通道）。"""
+    socket = _socket_path(host, port)
+    if os.path.exists(socket):
+        # 检查 socket 是否还有效
+        test_cmd = _build_ssh_base(host, port, use_key=True)
+        test_cmd.append("-O", "check")
+        result = subprocess.run(test_cmd, capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            return True
+        else:
+            # Socket 失效，清理
+            try:
+                os.unlink(socket)
+            except OSError:
+                pass
+
+    os.makedirs(SOCKET_DIR, exist_ok=True)
+
+    # 尝试用密钥建立
+    if os.path.exists(DEFAULT_KEY_PATH):
+        passphrase = _get_key_passphrase()
+        # 如果有口令，需要用 sshpass 预先解锁
+        if passphrase:
+            # 使用 expect 或 SSH_ASKPASS 传入口令
+            ssh_cmd = [
+                "ssh", "-o", "StrictHostKeyChecking=no",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ConnectTimeout=10",
+                "-M", "-S", socket,
+                "-i", DEFAULT_KEY_PATH,
+                "-o", f"UserKnownHostsFile=/dev/null",
+                "-p", str(port), host,
+                "-N", "-f"
+            ]
+            # 使用 expect 自动输入口令
+            expect_script = f"""
+import pexpect, sys
+child = pexpect.spawn('{" ".join(ssh_cmd)}', timeout=15)
+idx = child.expect(['Enter passphrase:', pexpect.EOF, pexpect.TIMEOUT], timeout=10)
+if idx == 0:
+    child.sendline(sys.argv[1])
+    child.expect(pexpect.EOF, timeout=10)
+sys.exit(child.exitstatus or 0)
+"""
+            try:
+                result = subprocess.run(
+                    ["python3", "-c", expect_script, passphrase],
+                    capture_output=True, text=True, timeout=20
+                )
+                if result.returncode == 0 and os.path.exists(socket):
+                    return True
+            except Exception:
+                pass
+        else:
+            ssh_cmd = [
+                "ssh", "-o", "StrictHostKeyChecking=no",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ConnectTimeout=10",
+                "-M", "-S", socket,
+                "-i", DEFAULT_KEY_PATH,
+                "-p", str(port), host,
+                "-N", "-f"
+            ]
+            result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=15)
+            if result.returncode == 0 and os.path.exists(socket):
+                return True
+
+    # Fallback: 使用密码建立 ControlMaster
+    password = _get_password()
+    if password:
+        ssh_cmd = [
+            "sshpass", "-p", password,
+            "ssh", "-o", "StrictHostKeyChecking=no",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ConnectTimeout=10",
+            "-M", "-S", socket,
+            "-p", str(port), host,
+            "-N", "-f"
+        ]
+        result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=15)
+        if result.returncode == 0 and os.path.exists(socket):
+            return True
+
+    return False
 
 
 def launch(args):
     """在远程服务器上启动训练任务（异步）。"""
+    host, port = args.host, args.port
 
-    # 1. 上传训练脚本
-    print(f"📤 上传训练脚本 {args.script} → {args.remote_dir}/{args.script}")
-    success = scp_upload(args.host, args.port, args.password, args.script, f"{args.remote_dir}/{args.script}")
-    if not success:
-        print("❌ 上传失败")
-        return
+    # 1. 建立 ControlMaster
+    print(f"🔗 正在连接 {host}:{port}...")
+    if not _ensure_control_master(host, port):
+        print("❌ 无法建立连接。请通过环境变量 REMOTE_SSH_PASSWORD 设置密码，或先运行 setup-keys 配置密钥认证。")
+        sys.exit(1)
+    print(f"✅ 连接成功")
 
-    # 2. Build remote launch command
-    # Use -u for unbuffered Python output
+    # 2. 上传训练脚本
+    remote_path = f"{args.remote_dir}/{os.path.basename(args.script)}"
+    print(f"📤 上传训练脚本 {args.script} → {remote_path}")
+
+    socket = _socket_path(host, port)
+    scp_cmd = [
+        "scp", "-o", "StrictHostKeyChecking=no",
+        "-S", socket,
+        args.script, f"{host}:{remote_path}"
+    ]
+    result = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        # Fallback: 直接用密码 scp
+        password = _get_password()
+        if password:
+            scp_cmd = [
+                "sshpass", "-p", password,
+                "scp", "-o", "StrictHostKeyChecking=no",
+                "-P", str(port), args.script, f"{host}:{remote_path}"
+            ]
+            result = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            print(f"❌ 上传失败: {result.stderr}")
+            sys.exit(1)
+
+    # 3. 启动远程训练
     log_path = f"{args.remote_dir}/{args.log}"
     remote_cmd = (
         f"cd {args.remote_dir} && "
-        f"nohup {args.remote_python} -u {args.script} > {log_path} 2>&1 & echo $!; exit"
+        f"nohup {args.remote_python} -u {os.path.basename(args.script)} > {log_path} 2>&1 & echo $!; exit"
     )
-
-    # 3. 启动远程训练
-    print(f"🚀 在 {args.host} 上启动训练...")
-    stdout, stderr, code = ssh_exec(args.host, args.port, args.password, remote_cmd, timeout=30)
+    print(f"🚀 在 {host} 上启动训练...")
+    stdout, stderr, code = _ssh_exec(host, port, remote_cmd, timeout=30)
 
     if code != 0:
         print(f"❌ 启动失败: {stderr}")
-        return
+        sys.exit(1)
 
     pid = stdout.strip().split('\n')[-1]
     print(f"✅ 训练已启动，远程 PID: {pid}")
-    print(f"📋 日志文件: {args.host}:{log_path}")
+    print(f"📋 日志文件: {host}:{log_path}")
     print(f"💡 使用 'status' 命令查看进度")
 
-    # 保存连接信息到本地
-    session_file = f".remote_train_session.json"
+    # 保存连接信息（不含密码）
     session = {
-        "host": args.host,
-        "port": args.port,
-        "password": args.password,
+        "host": host,
+        "port": port,
         "pid": pid,
         "log": log_path,
         "remote_dir": args.remote_dir,
         "script": args.script,
         "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    with open(session_file, "w") as f:
-        json.dump(session, f, indent=2)
-    print(f"💾 会话信息已保存到 {session_file}")
+    _save_session(session)
+    print(f"💾 会话信息已保存到 {SESSION_FILE}（不含密码）")
 
 
 def get_status(args):
     """查询远程训练状态和进度。"""
+    session = _get_session()
+    if not session:
+        print("❌ 未找到会话文件，请先运行 launch")
+        sys.exit(1)
 
-    # 尝试读取本地会话文件
-    session_file = ".remote_train_session.json"
-    if os.path.exists(session_file):
-        with open(session_file) as f:
-            session = json.load(f)
-        host = session.get("host", args.host)
-        port = session.get("port", args.port)
-        password = session.get("password", args.password)
-        log_path = session.get("log", f"{args.remote_dir}/{args.log}")
-        pid = session.get("pid")
-    else:
-        host = args.host
-        port = args.port
-        password = args.password
-        log_path = f"{args.remote_dir}/{args.log}"
-        pid = None
+    host = session["host"]
+    port = session["port"]
+    pid = session.get("pid")
+    log_path = session.get("log")
 
-    # 检查进程是否还在运行
+    tail_lines = args.tail_lines if hasattr(args, 'tail_lines') and args.tail_lines else 30
+
+    # 检查进程
     if pid:
         check_cmd = f"ps -p {pid} -o pid,pcpu,pmem,etime,args --no-headers 2>/dev/null"
-        stdout, _, code = ssh_exec(host, port, password, check_cmd)
+        stdout, _, code = _ssh_exec(host, port, check_cmd)
         if code == 0 and stdout.strip():
             print(f"🟢 训练进程运行中:")
             print(f"   {stdout.strip()}")
         else:
             print(f"🔴 训练进程已结束 (PID {pid})")
 
-    # 检查 GPU 使用情况
+    # GPU 状态
     gpu_cmd = "nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu --format=csv,noheader 2>/dev/null"
-    stdout, _, _ = ssh_exec(host, port, password, gpu_cmd)
+    stdout, _, _ = _ssh_exec(host, port, gpu_cmd)
     if stdout.strip():
         parts = stdout.strip().split(", ")
         if len(parts) >= 4:
             print(f"🎮 GPU: {parts[0]} / {parts[1]}, 利用率: {parts[2]}, 温度: {parts[3]}")
 
-    # 读取日志最后 N 行
-    log_cmd = f"tail -{args.tail_lines} {log_path} 2>/dev/null"
-    stdout, _, _ = ssh_exec(host, port, password, log_cmd)
-    if stdout.strip():
-        print(f"\n📋 最新日志 ({log_path}):")
-        print("-" * 60)
+    # 日志
+    if log_path:
+        log_cmd = f"tail -{tail_lines} {log_path} 2>/dev/null"
+        stdout, _, _ = _ssh_exec(host, port, log_cmd)
+        if stdout.strip():
+            print(f"\n📋 最新日志 ({log_path}):")
+            print("-" * 60)
 
-        # 提取关键训练指标
-        lines = stdout.strip().split('\n')
-        progress_info = []
-        for line in lines:
-            # 解析训练 loss 行
-            loss_match = re.search(r"'loss':\s*'?([\d.]+)'?", line)
-            eval_match = re.search(r"'eval_loss':\s*'?([\d.]+)'?", line)
-            lr_match = re.search(r"'learning_rate':\s*'?([\d.e+-]+)'?", line)
-            epoch_match = re.search(r"'epoch':\s*'?([\d.]+)'?", line)
-            step_match = re.search(r"(\d+)%\|", line)
+            lines = stdout.strip().split('\n')
+            progress_info = []
+            for line in lines:
+                loss_match = re.search(r"'loss':\s*'?([\d.]+)'?", line)
+                eval_match = re.search(r"'eval_loss':\s*'?([\d.]+)'?", line)
+                lr_match = re.search(r"'learning_rate':\s*'?([\d.e+-]+)'?", line)
+                epoch_match = re.search(r"'epoch':\s*'?([\d.]+)'?", line)
 
-            if loss_match:
-                progress_info.append(f"  📉 Train Loss: {loss_match.group(1)}")
-                if lr_match:
-                    progress_info.append(f"  📈 LR: {lr_match.group(1)}")
-                if epoch_match:
-                    progress_info.append(f"  🔄 Epoch: {epoch_match.group(1)}")
+                if loss_match:
+                    progress_info.append(f"  📉 Train Loss: {loss_match.group(1)}")
+                    if lr_match:
+                        progress_info.append(f"  📈 LR: {lr_match.group(1)}")
+                    if epoch_match:
+                        progress_info.append(f"  🔄 Epoch: {epoch_match.group(1)}")
+                if eval_match:
+                    progress_info.append(f"  🧪 Eval Loss: {eval_match.group(1)}")
 
-            if eval_match:
-                progress_info.append(f"  🧪 Eval Loss: {eval_match.group(1)}")
+            for line in lines:
+                print(line)
 
-        # 输出日志
-        for line in lines:
-            print(line)
+            if progress_info:
+                print("\n📊 训练指标摘要:")
+                for info in progress_info:
+                    print(info)
+        else:
+            print("⚠️ 日志文件为空或不存在")
 
-        # 输出关键指标摘要
-        if progress_info:
-            print("\n📊 训练指标摘要:")
-            for info in progress_info:
-                print(info)
-    else:
-        print("⚠️ 日志文件为空或不存在")
-
-    # 检查日志文件大小（判断是否有新输出）
-    size_cmd = f"stat --format=%s {log_path} 2>/dev/null"
-    stdout, _, _ = ssh_exec(host, port, password, size_cmd)
-    if stdout.strip():
-        size_kb = int(stdout.strip()) / 1024
-        print(f"\n📄 日志大小: {size_kb:.1f} KB")
+        # 日志大小
+        size_cmd = f"stat --format=%s {log_path} 2>/dev/null"
+        stdout, _, _ = _ssh_exec(host, port, size_cmd)
+        if stdout.strip():
+            size_kb = int(stdout.strip()) / 1024
+            print(f"\n📄 日志大小: {size_kb:.1f} KB")
 
 
 def get_logs(args):
     """获取完整或尾部日志。"""
-    session_file = ".remote_train_session.json"
-    if os.path.exists(session_file):
-        with open(session_file) as f:
-            session = json.load(f)
-        log_path = session.get("log", f"{args.remote_dir}/{args.log}")
-    else:
-        log_path = f"{args.remote_dir}/{args.log}"
+    session = _get_session()
+    if not session:
+        print("❌ 未找到会话文件，请先运行 launch")
+        sys.exit(1)
+
+    host = session["host"]
+    port = session["port"]
+    log_path = session.get("log", f"{session.get('remote_dir', '/root')}/{args.log}")
 
     lines = args.tail_lines if args.tail_lines else 100
     log_cmd = f"tail -{lines} {log_path} 2>/dev/null"
-    stdout, _, _ = ssh_exec(args.host, args.port, args.password, log_cmd, timeout=30)
+    stdout, _, _ = _ssh_exec(host, port, log_cmd, timeout=30)
     print(stdout if stdout.strip() else "⚠️ 无日志输出")
 
 
 def stop(args):
     """终止远程训练进程。"""
-    session_file = ".remote_train_session.json"
-    if os.path.exists(session_file):
-        with open(session_file) as f:
-            session = json.load(f)
-        pid = session.get("pid")
-    else:
+    session = _get_session()
+    if not session:
         print("❌ 未找到会话文件")
-        return
+        sys.exit(1)
 
+    pid = session.get("pid")
     if not pid:
         print("❌ 未找到 PID")
-        return
+        sys.exit(1)
 
+    host, port = session["host"], session["port"]
     kill_cmd = f"kill {pid} 2>/dev/null; sleep 1; ps -p {pid} 2>/dev/null || echo 'Process terminated'"
-    stdout, _, _ = ssh_exec(args.host, args.port, args.password, kill_cmd)
+    stdout, _, _ = _ssh_exec(host, port, kill_cmd)
     print(f"🛑 终止进程 PID {pid}")
     print(stdout.strip())
 
 
+def setup_keys(args):
+    """配置 SSH 密钥认证。
+
+    密码通过 REMOTE_SSH_PASSWORD 环境变量传入。
+    可选通过 --passphrase 设置私钥口令。
+    """
+    host, port = args.host, args.port
+    password = _get_password()
+    if not password:
+        print("❌ 请通过环境变量 REMOTE_SSH_PASSWORD 设置密码")
+        sys.exit(1)
+
+    # 1. 生成密钥对
+    if os.path.exists(DEFAULT_KEY_PATH):
+        print(f"⚠️ 密钥已存在: {DEFAULT_KEY_PATH}")
+        overwrite = input("是否覆盖？(y/N): ").strip().lower()
+        if overwrite != 'y':
+            print("❌ 取消操作")
+            sys.exit(1)
+
+    passphrase = args.passphrase if hasattr(args, 'passphrase') and args.passphrase else ""
+
+    print(f"🔑 正在生成密钥对...")
+    keygen_cmd = ["ssh-keygen", "-t", "ed25519", "-f", DEFAULT_KEY_PATH, "-N", passphrase, "-C", "deepspeed-remote"]
+    result = subprocess.run(keygen_cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"❌ 密钥生成失败: {result.stderr}")
+        sys.exit(1)
+    print(f"✅ 密钥已生成: {DEFAULT_KEY_PATH}")
+
+    # 2. 上传公钥到远程机器
+    pub_key_path = f"{DEFAULT_KEY_PATH}.pub"
+    with open(pub_key_path) as f:
+        pub_key = f.read().strip()
+
+    # 创建 .ssh 目录并追加公钥
+    remote_setup = (
+        f"mkdir -p ~/.ssh && "
+        f"chmod 700 ~/.ssh && "
+        f"touch ~/.ssh/authorized_keys && "
+        f"chmod 600 ~/.ssh/authorized_keys && "
+        f"grep -qF '{pub_key}' ~/.ssh/authorized_keys || echo '{pub_key}' >> ~/.ssh/authorized_keys"
+    )
+    print(f"📤 正在将公钥上传到 {host}...")
+    stdout, stderr, code = sshpass_exec(host, port, password, remote_setup, timeout=15)
+    if code != 0:
+        print(f"❌ 公钥上传失败: {stderr}")
+        sys.exit(1)
+    print(f"✅ 公钥已配置到远程机器")
+
+    # 3. 验证密钥登录
+    print(f"🔐 正在验证密钥登录...")
+    if passphrase:
+        # 需要 ssh-agent 或 expect 来测试
+        verify_cmd = [
+            "ssh", "-o", "StrictHostKeyChecking=no",
+            "-o", "BatchMode=yes",  # 禁止交互式密码输入
+            "-i", DEFAULT_KEY_PATH,
+            "-p", str(port), host, "echo ok"
+        ]
+    else:
+        verify_cmd = [
+            "ssh", "-o", "StrictHostKeyChecking=no",
+            "-o", "BatchMode=yes",
+            "-i", DEFAULT_KEY_PATH,
+            "-p", str(port), host, "echo ok"
+        ]
+    result = subprocess.run(verify_cmd, capture_output=True, text=True, timeout=10)
+
+    if result.returncode == 0 and "ok" in result.stdout:
+        print(f"✅ 密钥认证验证成功！以后连接不再需要密码。")
+        # 建立 ControlMaster
+        _ensure_control_master(host, port)
+    elif passphrase:
+        print(f"✅ 密钥已配置成功。由于设置了口令，后续连接时需要通过环境变量 REMOTE_SSH_KEY_PASSPHRASE 提供口令。")
+    else:
+        print(f"⚠️ 密钥验证失败，可能需要等待 authorized_keys 生效。密码仍可作为 fallback 使用。")
+
+
+def check_connection(args):
+    """检查当前连接状态。"""
+    session = _get_session()
+    if not session:
+        print("❌ 未找到会话文件")
+
+        # 检查是否有可用的密钥
+        if os.path.exists(DEFAULT_KEY_PATH):
+            print(f"🔑 发现密钥: {DEFAULT_KEY_PATH}")
+            has_passphrase = False
+            try:
+                with open(DEFAULT_KEY_PATH, 'r') as f:
+                    if "ENCRYPTED" in f.read():
+                        has_passphrase = True
+            except Exception:
+                pass
+            if has_passphrase:
+                print("⚠️ 私钥已设口令，连接时需要 REMOTE_SSH_KEY_PASSPHRASE")
+            else:
+                print("✅ 私钥未设口令，可直接使用")
+        else:
+            print("🔑 未发现密钥，需要通过密码或 setup-keys 配置")
+        return
+
+    host, port = session["host"], session["port"]
+    socket = _socket_path(host, port)
+
+    if os.path.exists(socket):
+        test_cmd = _build_ssh_base(host, port, use_key=True)
+        test_cmd.append("-O")
+        test_cmd.append("check")
+        result = subprocess.run(test_cmd, capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            print(f"✅ ControlMaster 连接活跃 ({socket})")
+            return
+
+    # 尝试密钥
+    if os.path.exists(DEFAULT_KEY_PATH):
+        print("🔑 发现密钥，尝试连接...")
+        stdout, stderr, code = _ssh_exec(host, port, "echo ok", timeout=10)
+        if code == 0:
+            print(f"✅ 密钥认证可用，正在建立 ControlMaster...")
+            if _ensure_control_master(host, port):
+                print(f"✅ ControlMaster 已建立")
+            return
+
+    print(f"⚠️ 无活跃连接。请设置 REMOTE_SSH_PASSWORD 环境变量或运行 setup-keys")
+
+
+def sshpass_exec(host, port, password, cmd, timeout=15):
+    """使用 sshpass + 密码执行 SSH 命令（仅在 setup-keys 等初始化场景使用）。"""
+    ssh_cmd = [
+        "sshpass", "-p", password,
+        "ssh", "-o", "StrictHostKeyChecking=no",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ConnectTimeout=10",
+        "-p", str(port), host, cmd
+    ]
+    try:
+        result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
+        return result.stdout, result.stderr, result.returncode
+    except subprocess.TimeoutExpired:
+        return "", "SSH timeout", 1
+
+
 def main():
-    parser = argparse.ArgumentParser(description="远程训练管理器")
+    parser = argparse.ArgumentParser(description="远程训练管理器（安全版）")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # launch 命令
     launch_parser = subparsers.add_parser("launch", help="在远程服务器上启动训练")
     launch_parser.add_argument("--host", required=True, help="SSH 地址 (user@host)")
     launch_parser.add_argument("--port", type=int, default=22, help="SSH 端口")
-    launch_parser.add_argument("--password", required=True, help="SSH 密码")
     launch_parser.add_argument("--script", required=True, help="训练脚本文件名（本地路径）")
     launch_parser.add_argument("--log", default="train_log.txt", help="远程日志文件名")
-    launch_parser.add_argument("--remote-dir", default="/root", help="Remote working directory")
-    launch_parser.add_argument("--remote-python", default="python3", help="Python executable on remote host")
+    launch_parser.add_argument("--remote-dir", default="/root", help="远程工作目录")
+    launch_parser.add_argument("--remote-python", default="python3", help="远程 Python 路径")
 
-    # status 命令
+    # status 命令（不需要额外参数，从 session 读取）
     status_parser = subparsers.add_parser("status", help="查询训练状态")
-    status_parser.add_argument("--host", help="SSH 地址")
-    status_parser.add_argument("--port", type=int, default=22, help="SSH 端口")
-    status_parser.add_argument("--password", help="SSH 密码")
-    status_parser.add_argument("--log", default="train_log.txt", help="日志文件名")
-    status_parser.add_argument("--remote-dir", default="/root", help="远程工作目录")
     status_parser.add_argument("--tail-lines", type=int, default=30, help="显示最后N行日志")
 
     # logs 命令
     logs_parser = subparsers.add_parser("logs", help="获取日志")
-    logs_parser.add_argument("--host", required=True, help="SSH 地址")
-    logs_parser.add_argument("--port", type=int, default=22, help="SSH 端口")
-    logs_parser.add_argument("--password", required=True, help="SSH 密码")
-    logs_parser.add_argument("--log", default="train_log.txt", help="日志文件名")
-    logs_parser.add_argument("--remote-dir", default="/root", help="远程工作目录")
     logs_parser.add_argument("--tail-lines", type=int, default=100, help="显示最后N行日志")
 
     # stop 命令
-    stop_parser = subparsers.add_parser("stop", help="终止训练")
-    stop_parser.add_argument("--host", help="SSH 地址")
-    stop_parser.add_argument("--port", type=int, default=22, help="SSH 端口")
-    stop_parser.add_argument("--password", help="SSH 密码")
+    subparsers.add_parser("stop", help="终止训练")
+
+    # setup-keys 命令
+    keys_parser = subparsers.add_parser("setup-keys", help="配置 SSH 密钥认证")
+    keys_parser.add_argument("--host", required=True, help="SSH 地址 (user@host)")
+    keys_parser.add_argument("--port", type=int, default=22, help="SSH 端口")
+    keys_parser.add_argument("--passphrase", default="", help="私钥口令（建议非独占环境设置）")
+
+    # check-connection 命令
+    subparsers.add_parser("check-connection", help="检查当前连接状态")
 
     args = parser.parse_args()
 
@@ -297,6 +598,10 @@ def main():
         get_logs(args)
     elif args.command == "stop":
         stop(args)
+    elif args.command == "setup-keys":
+        setup_keys(args)
+    elif args.command == "check-connection":
+        check_connection(args)
 
 
 if __name__ == "__main__":
