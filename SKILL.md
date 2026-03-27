@@ -38,14 +38,92 @@ This skill enables OpenClaw to perform efficient model fine-tuning using DeepSpe
 
 **你（agent）在处理远程训练时，必须遵循以下流程：**
 
-#### Step 1: 获取密码并验证连接
+#### Step 0: 询问进度汇报偏好（远程训练必问）
 
-当用户提供远程机器的密码时，通过 `exec` 的 `env` 参数注入环境变量，**不要将密码写入任何文件**：
+**在开始任何远程训练操作之前**，必须询问用户希望如何接收进度更新：
+
+> 在开始之前确认一下：你希望我每完成一步操作都向你汇报状态吗？
+>
+> 比如"正在连接远程机器…"、"依赖安装完成…"、"训练已启动…"这样。
+>
+> - **实时汇报**：每一步都告诉你，你能随时知道进展
+> - **关键节点汇报**：只在重要节点（连接成功、训练开始、训练完成/出错）通知你
+> - **完成后汇报**：只在全部完成或出错时才通知你，中间安静跑
+
+根据用户选择，在整个远程训练流程中遵循对应的汇报策略。
+
+#### 🔴 关键规则：所有远程操作必须通过 subagent 执行
+
+**所有远程操作（连接、安装依赖、启动训练、检查状态）都不得在主 agent 中直接执行，必须通过 `sessions_spawn` 分派给 subagent。**
+
+**原因**：SSH 远程操作可能耗时很长（安装依赖几分钟到几十分钟），直接 `exec` 会阻塞主 agent，用户在 channel 看到转圈圈无任何反馈。`sessions_spawn` 是 OpenClaw 框架级异步机制——主 agent spawn 后立即恢复控制权，可以继续与用户交互；subagent 在后台完成工作后自动 push 结果回来。
+
+**操作模式：**
+
+1. 主 agent 用 `sessions_spawn` 创建 subagent，task 中描述要执行的远程操作
+2. 主 agent **立即向用户发送消息**告知任务已启动
+3. 主 agent 用 `sessions_yield` 释放控制权，等待 subagent 完成
+4. subagent 完成后自动通知主 agent，主 agent 将结果转达给用户
+5. 主 agent 继续下一步操作（如有）
+
+**示例流程：**
 
 ```
-exec(
-  command="python3 scripts/remote_train.py launch --host root@... --port 37474 --script train.py",
-  env={"REMOTE_SSH_PASSWORD": "用户提供的密码"}
+# 1. 主 agent spawn subagent 执行远程操作
+sessions_spawn(
+  task="连接远程服务器并安装依赖。执行命令：
+    REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py install-deps --packages 'torch deepspeed transformers peft'
+    安装完成后运行 dep-status 确认结果，返回安装是否成功及日志摘要。",
+  label="install-deps",
+  mode="run"
+)
+
+# 2. 主 agent 立即告诉用户（不等待 subagent）
+message(action=send, text="📦 已启动后台任务安装依赖，完成后会自动通知你。")
+
+# 3. 等待 subagent 完成
+sessions_yield()
+
+# 4. 收到 subagent 结果后，转达给用户
+message(action=send, text="✅ 依赖安装完成！torch、deepspeed、transformers、peft 均已就绪。")
+```
+
+**多步骤场景**（安装依赖 → 启动训练 → 监控）：
+
+```
+# Step 1: spawn subagent 安装依赖
+sessions_spawn(task="远程安装依赖...", label="step1-install")
+message(action=send, text="📦 第1步：安装依赖中...")
+sessions_yield()
+# → 收到结果后
+
+# Step 2: spawn subagent 启动训练
+sessions_spawn(task="远程启动训练...", label="step2-launch")
+message(action=send, text="🚀 第2步：启动训练中...")
+sessions_yield()
+# → 收到结果后
+
+# Step 3: spawn subagent 检查初始状态
+sessions_spawn(task="检查训练状态...", label="step3-status")
+sessions_yield()
+# → 汇报结果
+```
+
+**⚠️ 绝对禁止**：在主 agent 中直接 `exec` 执行远程 SSH 命令（remote_train.py 的任何子命令）。这会导致阻塞，用户看到转圈圈。
+
+#### Step 1: 获取密码并验证连接
+
+当用户提供远程机器的密码时，**spawn subagent** 去验证连接，不要在主 agent 中直接 exec：
+
+**spawn subagent 去验证连接**：
+```
+sessions_spawn(
+  task="验证远程连接并执行后续操作。
+    执行命令（通过 env 传入密码，不要写入文件）：
+    exec(command='python3 scripts/remote_train.py check-connection', env={'REMOTE_SSH_PASSWORD': 'xxx'})
+    返回连接结果。",
+  label="connect-check",
+  mode="run"
 )
 ```
 
@@ -110,29 +188,43 @@ exec(
 ### Commands
 
 ```bash
-# 1. Launch remote training (password via env var, async)
+# 1. Launch remote training (password via env var)
 REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py launch \
   --host root@connect.example.com \
   --port 37474 \
   --script train_qwen25_0.5b.py \
   --log train_log.txt
 
-# 2. Check status (reuses ControlMaster, no password needed)
+# 2. Install dependencies in background (non-blocking!)
+python3 scripts/remote_train.py install-deps \
+  --packages "torch deepspeed transformers peft datasets accelerate"
+
+# or install from requirements file
+python3 scripts/remote_train.py install-deps \
+  --requirements /root/requirements.txt
+
+# 3. Check dependency installation progress
+python3 scripts/remote_train.py dep-status [--tail-lines 20]
+
+# 4. Check training status (reuses ControlMaster, no password needed)
 python3 scripts/remote_train.py status --tail-lines 20
 
-# 3. Get more logs
+# 5. Get more logs
 python3 scripts/remote_train.py logs --tail-lines 100
 
-# 4. Stop if needed
+# 6. Run a quick command on remote (for checks like nvidia-smi, free -h)
+python3 scripts/remote_train.py remote-exec "nvidia-smi"
+
+# 7. Stop if needed
 python3 scripts/remote_train.py stop
 
-# 5. Setup SSH key authentication
+# 8. Setup SSH key authentication
 REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py setup-keys \
   --host root@connect.example.com \
   --port 37474 \
   [--use-passphrase]  # 从 REMOTE_SSH_KEY_PASSPHRASE 环境变量读取
 
-# 6. Check connection status
+# 9. Check connection status
 python3 scripts/remote_train.py check-connection
 ```
 
