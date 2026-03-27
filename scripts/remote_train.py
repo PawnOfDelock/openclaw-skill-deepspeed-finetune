@@ -167,48 +167,35 @@ def _ensure_control_master(host, port):
     # 尝试用密钥建立
     if os.path.exists(DEFAULT_KEY_PATH):
         passphrase = _get_key_passphrase()
-        # 如果有口令，需要用 sshpass 预先解锁
+        ssh_cmd = [
+            "ssh", "-o", "StrictHostKeyChecking=no",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ConnectTimeout=10",
+            "-M", "-S", socket,
+            "-i", DEFAULT_KEY_PATH,
+            "-p", str(port), host,
+            "-N", "-f"
+        ]
         if passphrase:
-            # 使用 expect 或 SSH_ASKPASS 传入口令
-            ssh_cmd = [
-                "ssh", "-o", "StrictHostKeyChecking=no",
-                "-o", "ServerAliveInterval=30",
-                "-o", "ConnectTimeout=10",
-                "-M", "-S", socket,
-                "-i", DEFAULT_KEY_PATH,
-                "-o", f"UserKnownHostsFile=/dev/null",
-                "-p", str(port), host,
-                "-N", "-f"
-            ]
-            # 使用 expect 自动输入口令
-            expect_script = f"""
-import pexpect, sys
-child = pexpect.spawn('{" ".join(ssh_cmd)}', timeout=15)
-idx = child.expect(['Enter passphrase:', pexpect.EOF, pexpect.TIMEOUT], timeout=10)
-if idx == 0:
-    child.sendline(sys.argv[1])
-    child.expect(pexpect.EOF, timeout=10)
-sys.exit(child.exitstatus or 0)
-"""
+            # 使用 SSH_ASKPASS 自动传入口令（无需 pexpect 依赖）
+            askpass_script = f"#!/bin/sh\necho '{passphrase}'\n"
+            askpass_path = os.path.join(SOCKET_DIR, f"askpass_{os.getpid()}")
+            with open(askpass_path, "w") as f:
+                f.write(askpass_script)
+            os.chmod(askpass_path, 0o700)
             try:
-                result = subprocess.run(
-                    ["python3", "-c", expect_script, passphrase],
-                    capture_output=True, text=True, timeout=20
-                )
+                env = {**os.environ, "DISPLAY": ":0", "SSH_ASKPASS": askpass_path, "SSH_ASKPASS_REQUIRE": "force"}
+                result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=15, env=env)
                 if result.returncode == 0 and os.path.exists(socket):
                     return True
             except Exception:
                 pass
+            finally:
+                try:
+                    os.unlink(askpass_path)
+                except OSError:
+                    pass
         else:
-            ssh_cmd = [
-                "ssh", "-o", "StrictHostKeyChecking=no",
-                "-o", "ServerAliveInterval=30",
-                "-o", "ConnectTimeout=10",
-                "-M", "-S", socket,
-                "-i", DEFAULT_KEY_PATH,
-                "-p", str(port), host,
-                "-N", "-f"
-            ]
             result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=15)
             if result.returncode == 0 and os.path.exists(socket):
                 return True

@@ -91,6 +91,22 @@ exec(
 
 - 如果用户**跳过**密钥配置：继续使用当前密码连接，后续操作仍需通过环境变量传入密码。
 
+#### 后续连接（密钥已配置场景）
+
+- **无口令密钥**：直接连接，不需要任何环境变量
+  ```
+  exec(command="python3 scripts/remote_train.py status")
+  ```
+
+- **有口令密钥**：通过 `REMOTE_SSH_KEY_PASSPHRASE` 环境变量传入口令，由脚本通过 SSH_ASKPASS 自动解锁私钥
+  ```
+  exec(
+    command="python3 scripts/remote_train.py launch --host root@... --port 37474 --script train.py",
+    env={"REMOTE_SSH_KEY_PASSPHRASE": "用户指定的口令"}
+  )
+  ```
+  注意：ControlMaster 建立后会复用连接，只有首次或 socket 断开时才需要传口令
+
 ### Commands
 
 ```bash
