@@ -84,8 +84,8 @@ exec(
 - 如果用户选择**非独占环境**，用户指定口令后：
   ```
   exec(
-    command="python3 scripts/remote_train.py setup-keys --host root@... --port 37474 --passphrase '用户指定的口令'",
-    env={"REMOTE_SSH_PASSWORD": "密码"}
+    command="python3 scripts/remote_train.py setup-keys --host root@... --port 37474 --use-passphrase",
+    env={"REMOTE_SSH_PASSWORD": "密码", "REMOTE_SSH_KEY_PASSPHRASE": "用户指定的口令"}
   )
   ```
 
@@ -130,7 +130,7 @@ python3 scripts/remote_train.py stop
 REMOTE_SSH_PASSWORD=xxx python3 scripts/remote_train.py setup-keys \
   --host root@connect.example.com \
   --port 37474 \
-  [--passphrase "my-secret"]
+  [--use-passphrase]  # 从 REMOTE_SSH_KEY_PASSPHRASE 环境变量读取
 
 # 6. Check connection status
 python3 scripts/remote_train.py check-connection

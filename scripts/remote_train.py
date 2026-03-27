@@ -74,12 +74,14 @@ def _get_session():
 def _save_session(session):
     """保存 session 文件（不包含密码/口令等敏感信息）。"""
     # 安全检查：确保不写入敏感字段
-    sensitive_keys = {"password", "passphrase", "key_passphrase", "REMOTE_SSH_PASSWORD"}
+    sensitive_keys = {"password", "passphrase", "key_passphrase", "REMOTE_SSH_PASSWORD", "REMOTE_SSH_KEY_PASSPHRASE"}
     for key in sensitive_keys:
         if key in session:
             del session[key]
     with open(SESSION_FILE, "w") as f:
         json.dump(session, f, indent=2, ensure_ascii=False)
+    # 限制文件权限，仅当前用户可读写
+    os.chmod(SESSION_FILE, 0o600)
 
 
 def _get_password():
@@ -163,6 +165,8 @@ def _ensure_control_master(host, port):
                 pass
 
     os.makedirs(SOCKET_DIR, exist_ok=True)
+    # 限制 socket 目录权限，仅当前用户可访问
+    os.chmod(SOCKET_DIR, 0o700)
 
     # 尝试用密钥建立
     if os.path.exists(DEFAULT_KEY_PATH):
@@ -419,7 +423,7 @@ def setup_keys(args):
             print("❌ 取消操作")
             sys.exit(1)
 
-    passphrase = args.passphrase if hasattr(args, 'passphrase') and args.passphrase else ""
+    passphrase = _get_key_passphrase() if (hasattr(args, 'use_passphrase') and args.use_passphrase) else ""
 
     print(f"🔑 正在生成密钥对...")
     keygen_cmd = ["ssh-keygen", "-t", "ed25519", "-f", DEFAULT_KEY_PATH, "-N", passphrase, "-C", "deepspeed-remote"]
@@ -493,9 +497,11 @@ def check_connection(args):
             print(f"🔑 发现密钥: {DEFAULT_KEY_PATH}")
             has_passphrase = False
             try:
+                # 只读取文件头部，不加载完整私钥内容
                 with open(DEFAULT_KEY_PATH, 'r') as f:
-                    if "ENCRYPTED" in f.read():
-                        has_passphrase = True
+                    header = f.read(64)
+                if "ENCRYPTED" in header:
+                    has_passphrase = True
             except Exception:
                 pass
             if has_passphrase:
@@ -575,7 +581,8 @@ def main():
     keys_parser = subparsers.add_parser("setup-keys", help="配置 SSH 密钥认证")
     keys_parser.add_argument("--host", required=True, help="SSH 地址 (user@host)")
     keys_parser.add_argument("--port", type=int, default=22, help="SSH 端口")
-    keys_parser.add_argument("--passphrase", default="", help="私钥口令（建议非独占环境设置）")
+    # passphrase 通过环境变量 REMOTE_SSH_KEY_PASSPHRASE 传入，不支持命令行参数（避免 ps 泄露）
+    keys_parser.add_argument("--use-passphrase", action="store_true", help="使用口令保护私钥（从 REMOTE_SSH_KEY_PASSPHRASE 环境变量读取）")
 
     # check-connection 命令
     subparsers.add_parser("check-connection", help="检查当前连接状态")
